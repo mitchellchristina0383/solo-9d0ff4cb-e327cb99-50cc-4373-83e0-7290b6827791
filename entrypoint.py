@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Container entrypoint: make the data volume writable, then drop privileges.
+"""Container entrypoint: make the data/volume mounts writable, then drop privileges.
 
 The image runs as root only long enough to take ownership of ``$DRILL_DATA_DIR``
-(a fresh named volume is root-owned), then execs the real command as an
-unprivileged user.  Running outside Docker as a non-root user this is a no-op.
+and the two dual-mode volume dirs (fresh named volumes are root-owned), then
+execs the real command as an unprivileged user.  Running outside Docker as a
+non-root user this is a no-op.
 """
 
 from __future__ import annotations
@@ -13,6 +14,14 @@ import sys
 
 DRILL_UID = 10001
 DRILL_GID = 10001
+
+
+def managed_dirs() -> list[str]:
+    return [
+        os.environ.get("DRILL_DATA_DIR", "/data"),
+        os.environ.get("DRILL_VOLUME_A", "/vols/a"),
+        os.environ.get("DRILL_VOLUME_B", "/vols/b"),
+    ]
 
 
 def take_ownership(path: str) -> None:
@@ -30,14 +39,15 @@ def main() -> None:
     if len(sys.argv) < 2:
         sys.exit("usage: entrypoint.py <command> [args...]")
 
-    data_dir = os.environ.get("DRILL_DATA_DIR", "/data")
     if os.geteuid() == 0:
-        take_ownership(data_dir)
+        for path in managed_dirs():
+            take_ownership(path)
         os.setgroups([])
         os.setgid(DRILL_GID)
         os.setuid(DRILL_UID)
     else:
-        os.makedirs(data_dir, exist_ok=True)
+        for path in managed_dirs():
+            os.makedirs(path, exist_ok=True)
 
     os.execvp(sys.argv[1], sys.argv[1:])
 

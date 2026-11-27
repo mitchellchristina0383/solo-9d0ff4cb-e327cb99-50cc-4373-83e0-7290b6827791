@@ -55,6 +55,8 @@ main {
   margin-bottom: 12px;
 }
 .field-row label { min-width: 96px; color: var(--muted); }
+.field-row label.radio { min-width: 0; color: var(--text); display: inline-flex; align-items: center; gap: 4px; }
+.field-row label.radio input { accent-color: var(--accent); }
 .field-row .hint, .hint { color: var(--muted); font-size: 12px; }
 .unit { color: var(--muted); }
 
@@ -131,6 +133,7 @@ button.danger { background: transparent; border-color: rgba(255, 107, 107, .6); 
   grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
   gap: 10px;
 }
+.volume-metrics { margin-top: 10px; }
 .metric {
   background: var(--panel-2);
   border: 1px solid var(--line);

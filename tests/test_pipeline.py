@@ -17,10 +17,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import compressor  # noqa: E402
 from compressor import (  # noqa: E402
     BLOCK_COUNT,
+    DEFAULT_LEVEL,
+    GZIP_HEADER,
     MAX_STAGED,
+    MAX_VOLUME_BYTES,
     SAMPLE,
     JobManager,
     JobSettings,
+    SegmentWriter,
+    fragment_sizes,
+    gzip_size_for_level,
     run_job,
 )
 
@@ -180,6 +186,118 @@ def test_cancel_releases_staging_and_artifact(workdir):
 
 
 # ---------------------------------------------------------------------------
+# dual-volume mode
+# ---------------------------------------------------------------------------
+
+GZ_SIZE = gzip_size_for_level(DEFAULT_LEVEL)  # exact level-6 gzip stream size
+
+
+def vol_dirs(workdir):
+    return [workdir / "vol_a", workdir / "vol_b"]
+
+
+def test_gzip_size_helper_matches_single_file_product(workdir):
+    job = run_job(JobSettings(level=6), workdir)
+    assert job.snapshot()["state"] == "complete"
+    assert job.final_path.stat().st_size == GZ_SIZE
+
+
+def test_dual_volume_exact_fit_cross_volume(workdir):
+    """Combined quota exactly matches the gzip size: must still succeed."""
+    caps = [GZ_SIZE // 2, GZ_SIZE - GZ_SIZE // 2]
+    vols = vol_dirs(workdir)
+    job = run_job(JobSettings(level=6, volumes=caps), workdir, volume_dirs=vols)
+    snap = job.snapshot()
+
+    assert snap["state"] == "complete", snap["error"]
+    assert snap["mode"] == "dual"
+    vols_info = snap["volumes"]
+    # Volume A is filled to exactly its quota, the overflow lands on B.
+    assert vols_info[0]["used"] == caps[0]
+    assert vols_info[1]["used"] == caps[1] > 0
+    assert vols_info[0]["used"] + vols_info[1]["used"] == GZ_SIZE == snap["gz_size"]
+    # The server keeps only segments — no assembled archive exists.
+    assert not job.final_path.exists()
+    assert not job.partial_path.exists()
+    segs = job.final_segments
+    assert segs and all(p.is_file() for p, _ in segs)
+    assert all(sz <= SegmentWriter.SEGMENT_CAP for _, sz in segs)
+    # Per-volume accounting matches the actual files on each volume.
+    for vi, vdir in enumerate(vols):
+        on_vol = [p for p, _ in segs if p.parent == vdir / "jobs" / job.id]
+        assert on_vol, f"volume {vi} has no segments"
+        assert sum(p.stat().st_size for p in on_vol) == vols_info[vi]["used"]
+    # Segments concatenated in order decompress to the original sample.
+    blob = b"".join(p.read_bytes() for p, _ in segs)
+    assert gzip.decompress(blob) == SAMPLE
+
+
+def test_dual_volume_segment_cap_splits_long_streams(workdir):
+    """One big-enough volume still gets multiple capped segments."""
+    caps = [GZ_SIZE, 0]
+    job = run_job(
+        JobSettings(level=6, volumes=caps), workdir, volume_dirs=vol_dirs(workdir)
+    )
+    snap = job.snapshot()
+    assert snap["state"] == "complete", snap["error"]
+    assert snap["volumes"][0]["used"] == GZ_SIZE
+    assert snap["volumes"][1]["used"] == 0
+    assert len(job.final_segments) >= 2  # 103548 B > 64 KiB segment cap
+    assert all(sz <= SegmentWriter.SEGMENT_CAP for _, sz in job.final_segments)
+
+
+def test_dual_volume_insufficient_space_cleans_both_volumes(workdir):
+    caps = [GZ_SIZE // 3, GZ_SIZE // 3]  # combined quota is not enough
+    vols = vol_dirs(workdir)
+    job = run_job(JobSettings(level=6, volumes=caps), workdir, volume_dirs=vols)
+    snap = job.snapshot()
+
+    assert snap["state"] == "failed"
+    assert "空间不足" in snap["error"]
+    assert snap["download_ready"] is False
+    assert snap["download_url"] is None
+    # This job's segments are removed from both volumes.
+    for vdir in vols:
+        assert not (vdir / "jobs" / job.id).exists()
+
+
+def test_dual_volume_second_volume_write_failure_cleans_both(workdir):
+    frags = fragment_sizes(DEFAULT_LEVEL)
+    # Header + blocks 0..7 exactly fill volume A; block 8 would land on B.
+    caps = [len(GZIP_HEADER) + sum(frags[:8]), 0]
+    caps[1] = GZ_SIZE - caps[0]
+    vols = vol_dirs(workdir)
+    job = run_job(
+        JobSettings(level=6, volumes=caps, fail_write_at=9),
+        workdir,
+        volume_dirs=vols,
+    )
+    snap = job.snapshot()
+
+    assert snap["state"] == "failed"
+    assert "写盘失败" in snap["error"]
+    assert "卷B" in snap["error"]
+    assert snap["written_order"] == list(range(8))
+    assert snap["download_ready"] is False
+    for vdir in vols:
+        assert not (vdir / "jobs" / job.id).exists()
+
+
+def test_dual_volume_cancel_cleans_segments(workdir):
+    vols = vol_dirs(workdir)
+    manager = JobManager(workdir, vols)
+    job = manager.create(
+        JobSettings(level=6, volumes=[GZ_SIZE, GZ_SIZE], slow_blocks={0: 2000})
+    )
+    time.sleep(0.15)
+    job.cancel()
+    assert job.wait(timeout=10) is True
+    assert job.snapshot()["state"] == "cancelled"
+    for vdir in vols:
+        assert not (vdir / "jobs" / job.id).exists()
+
+
+# ---------------------------------------------------------------------------
 # Flask API
 # ---------------------------------------------------------------------------
 
@@ -213,6 +331,10 @@ def test_api_meta_and_sample(client):
     assert meta["block_count"] == BLOCK_COUNT
     assert meta["max_staged"] == MAX_STAGED
     assert meta["compress_slots"] == 2
+    dual = meta["dual_volume"]
+    assert dual["typical_gz_size"] == GZ_SIZE
+    assert sum(dual["suggested_volumes"]) == GZ_SIZE
+    assert len(dual["dirs"]) == 2
     sample = client.get("/api/sample")
     assert sample.status_code == 200
     assert sample.data == SAMPLE
@@ -224,6 +346,7 @@ def test_api_page_loads(client):
     body = page.data.decode("utf-8")
     assert "暂存峰值" in body
     assert "下载 backup.gz" in body
+    assert "双卷分段" in body
 
 
 def test_api_full_job_download_roundtrip(client):
@@ -258,6 +381,51 @@ def test_api_write_failure_returns_no_download(client):
     assert download.status_code == 409
     assert download.is_json
     assert "没有可下载文件" in download.get_json()["error"]
+
+
+def test_api_dual_volume_exact_fit_streams_segments(client):
+    """Cross-volume backup whose combined quota is exactly enough."""
+    caps = [GZ_SIZE // 2, GZ_SIZE - GZ_SIZE // 2]
+    created = client.post("/api/jobs", json={"level": 6, "volumes": caps})
+    assert created.status_code == 201, created.get_json()
+    job_id = created.get_json()["job_id"]
+
+    snap = _wait_for(client, job_id)
+    assert snap["state"] == "complete", snap["error"]
+    assert snap["mode"] == "dual"
+    assert snap["volumes"][0]["used"] == caps[0]
+    assert snap["volumes"][1]["used"] == caps[1]
+    assert snap["volumes"][0]["segments"] >= 1
+    assert snap["volumes"][1]["segments"] >= 1
+
+    download = client.get(f"/api/jobs/{job_id}/download")
+    assert download.status_code == 200
+    assert download.headers["Content-Type"] == "application/gzip"
+    assert download.headers["Content-Length"] == str(GZ_SIZE)
+    # Streamed segment-by-segment, not assembled in memory.
+    assert download.is_streamed
+    assert gzip.decompress(download.data) == SAMPLE
+
+    job = __import__("app").manager.get(job_id)
+    assert not job.final_path.exists()
+    assert job.final_segments and all(p.is_file() for p, _ in job.final_segments)
+
+
+def test_api_dual_volume_insufficient_space_no_download(client):
+    caps = [GZ_SIZE // 3, GZ_SIZE // 3]
+    created = client.post("/api/jobs", json={"level": 6, "volumes": caps})
+    assert created.status_code == 201, created.get_json()
+    job_id = created.get_json()["job_id"]
+
+    snap = _wait_for(client, job_id)
+    assert snap["state"] == "failed"
+    assert "空间不足" in snap["error"]
+    assert snap["download_ready"] is False
+    assert client.get(f"/api/jobs/{job_id}/download").status_code == 409
+
+    job = __import__("app").manager.get(job_id)
+    for vdir in job.volume_dirs:
+        assert not (Path(vdir) / "jobs" / job_id).exists()
 
 
 def test_api_live_fail_write_trigger(client):
@@ -310,6 +478,14 @@ def test_api_conflict_when_job_running(client):
         ({"fail_write_at": 17}, "步号"),
         ({"fail_write_at": "x"}, "步号"),
         ({"fail_write_at": True}, "步号"),
+        ({"volumes": [1]}, "volumes"),
+        ({"volumes": [1, 2, 3]}, "volumes"),
+        ({"volumes": "x"}, "volumes"),
+        ({"volumes": [100, -1]}, "卷可写"),
+        ({"volumes": [100, "x"]}, "卷可写"),
+        ({"volumes": [100, True]}, "卷可写"),
+        ({"volumes": [0, 0]}, "都为 0"),
+        ({"volumes": [MAX_VOLUME_BYTES + 1, 1]}, "卷可写"),
     ],
 )
 def test_api_validation(client, payload, fragment):

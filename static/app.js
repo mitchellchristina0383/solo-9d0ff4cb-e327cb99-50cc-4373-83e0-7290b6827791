@@ -48,6 +48,15 @@ async function loadMeta() {
   $("base-delay").max = String(state.meta.base_delay_max);
   buildBlockSelect();
   buildFailSelect();
+  const dv = state.meta.dual_volume;
+  if (dv) {
+    $("vol-a").value = String(dv.suggested_volumes[0]);
+    $("vol-b").value = String(dv.suggested_volumes[1]);
+    $("vol-hint").textContent =
+      `级别 ${state.meta.default_level} 的 gzip 恰为 ${fmtBytes(dv.typical_gz_size)}，` +
+      `默认值两卷合计刚好够用；段上限 ${fmtBytes(dv.segment_bytes)}`;
+    $("m-seg-cap").textContent = `≤ ${fmtBytes(dv.segment_bytes)} / 段`;
+  }
   renderBlocks(null);
 }
 
@@ -123,6 +132,11 @@ function addSlowBlock() {
 
 // --- job lifecycle ----------------------------------------------------------
 
+function currentMode() {
+  const checked = document.querySelector('input[name="storage-mode"]:checked');
+  return checked ? checked.value : "single";
+}
+
 async function startJob(event) {
   event.preventDefault();
   $("form-error").textContent = "";
@@ -132,6 +146,18 @@ async function startJob(event) {
     slow_blocks: Object.fromEntries(state.slow.entries()),
     fail_write_at: $("fail-at").value ? Number($("fail-at").value) : null,
   };
+  if (currentMode() === "dual") {
+    const caps = [Number($("vol-a").value), Number($("vol-b").value)];
+    if (caps.some((c) => !Number.isInteger(c) || c < 0)) {
+      $("form-error").textContent = "两卷可写字节数需为不小于 0 的整数。";
+      return;
+    }
+    if (caps[0] + caps[1] === 0) {
+      $("form-error").textContent = "两卷可写字节数不能都为 0。";
+      return;
+    }
+    payload.volumes = caps;
+  }
   try {
     const job = await api("/api/jobs", { method: "POST", body: JSON.stringify(payload) });
     state.job = job;
@@ -211,6 +237,19 @@ function applyJob(job) {
   $("m-elapsed").textContent = `${job.elapsed.toFixed(2)}s`;
   $("m-size").textContent = job.gz_size ? fmtBytes(job.gz_size) : "—";
 
+  const volMetrics = $("volume-metrics");
+  if (job.mode === "dual" && job.volumes) {
+    volMetrics.hidden = false;
+    const [a, b] = job.volumes;
+    $("m-vol-a").textContent = fmtBytes(a.used);
+    $("m-vol-a-cap").textContent = `上限 ${fmtBytes(a.capacity)} · ${a.segments} 段`;
+    $("m-vol-b").textContent = fmtBytes(b.used);
+    $("m-vol-b-cap").textContent = `上限 ${fmtBytes(b.capacity)} · ${b.segments} 段`;
+    $("m-segments").textContent = String(a.segments + b.segments);
+  } else {
+    volMetrics.hidden = true;
+  }
+
   $("order-compressed").textContent = job.compressed_order.length
     ? job.compressed_order.join(" → ")
     : "—";
@@ -225,13 +264,18 @@ function applyJob(job) {
       ? "已布置写盘失败：下一次块写入时触发。"
       : "正在进行：蓝=压缩中，紫=已压好待写，绿=已写入。";
   } else if (job.state === "complete") {
-    message.textContent = `完成：${job.written_count} 块按原序写入，暂存峰值 ${job.staging_peak}。`;
+    message.textContent = job.mode === "dual" && job.volumes
+      ? `完成：${job.written_count} 块按原序写入，卷 A ${fmtBytes(job.volumes[0].used)} + 卷 B ${fmtBytes(job.volumes[1].used)}，分段全部落盘。`
+      : `完成：${job.written_count} 块按原序写入，暂存峰值 ${job.staging_peak}。`;
     message.classList.add("ok");
   } else if (job.state === "failed") {
-    message.textContent = `作业失败：${job.error || "未知错误"}。残包已删除，暂存已释放。`;
+    const cleaned = job.mode === "dual" ? "两卷分段已清理" : "残包已删除";
+    message.textContent = `作业失败：${job.error || "未知错误"}。${cleaned}，暂存已释放。`;
     message.classList.add("error");
   } else if (job.state === "cancelled") {
-    message.textContent = "作业已取消，残包已删除。";
+    message.textContent = job.mode === "dual"
+      ? "作业已取消，两卷分段已清理。"
+      : "作业已取消，残包已删除。";
   }
 
   $("cancel").disabled = job.state !== "running";
@@ -368,6 +412,11 @@ $("add-slow").addEventListener("click", addSlowBlock);
 $("cancel").addEventListener("click", cancelJob);
 $("fail-now").addEventListener("click", failWriteNow);
 $("verify").addEventListener("click", verifyInBrowser);
+document.querySelectorAll('input[name="storage-mode"]').forEach((el) => {
+  el.addEventListener("change", () => {
+    $("volume-row").hidden = currentMode() !== "dual";
+  });
+});
 $("download-link").addEventListener("click", (event) => {
   if (!state.downloadUrl) event.preventDefault();
 });

@@ -26,41 +26,60 @@ from compressor import (
     MAX_DELAY_MS,
     MAX_LEVEL,
     MAX_STAGED,
+    MAX_VOLUME_BYTES,
     MIN_LEVEL,
     SAMPLE,
     SAMPLE_SHA256,
     TOTAL_SIZE,
+    VOLUME_COUNT,
     Conflict,
     JobError,
     JobManager,
     JobSettings,
     NotFound,
+    SegmentWriter,
+    gzip_size_for_level,
 )
 
 MAX_SLOW_BLOCKS = COMPRESS_SLOTS + MAX_STAGED
 
 DATA_DIR = Path(os.environ.get("DRILL_DATA_DIR", Path(__file__).parent / "data")).resolve()
+VOLUME_DIRS = [
+    Path(os.environ.get("DRILL_VOLUME_A", DATA_DIR / "vol_a")).resolve(),
+    Path(os.environ.get("DRILL_VOLUME_B", DATA_DIR / "vol_b")).resolve(),
+]
+# Download streaming chunk: memory stays flat no matter how big the gzip is.
+STREAM_CHUNK = 64 * 1024
+# The sample is deterministic, so the level-6 gzip size is known up front and
+# can prefill the dual-volume quotas (combined exactly enough).
+TYPICAL_GZ_SIZE = gzip_size_for_level(DEFAULT_LEVEL)
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 64 * 1024
 app.json.ensure_ascii = False
 
 
-def _prepare_data_dir(path: Path) -> JobManager:
-    """Prepare the data dir for a fresh process.
+def _prepare_data_dir(path: Path, volume_dirs: list[Path]) -> JobManager:
+    """Prepare the data dir and volume dirs for a fresh process.
 
-    Job state lives in memory, so archives from a previous process are
-    unreachable (their download URLs no longer resolve).  Clear them at
-    startup; this also removes any ``.part`` file left by a killed process.
+    Job state lives in memory, so archives and segments from a previous
+    process are unreachable (their download URLs no longer resolve).  Clear
+    them at startup; this also removes any ``.part`` file or segment left by
+    a killed process.
     """
     jobs_dir = path / "jobs"
     if jobs_dir.exists():
         shutil.rmtree(jobs_dir, ignore_errors=True)
     jobs_dir.mkdir(parents=True, exist_ok=True)
-    return JobManager(path)
+    for vdir in volume_dirs:
+        vjobs = Path(vdir) / "jobs"
+        if vjobs.exists():
+            shutil.rmtree(vjobs, ignore_errors=True)
+        vjobs.mkdir(parents=True, exist_ok=True)
+    return JobManager(path, volume_dirs)
 
 
-manager = _prepare_data_dir(DATA_DIR)
+manager = _prepare_data_dir(DATA_DIR, VOLUME_DIRS)
 
 
 # --- validation -------------------------------------------------------------
@@ -115,11 +134,29 @@ def _parse_settings(payload: dict) -> JobSettings:
             raise JobError(f"写盘失败步号必须在 1–{BLOCK_COUNT} 之间")
         fail_at = fail_raw
 
+    vols_raw = payload.get("volumes")
+    volumes = None
+    if vols_raw is not None:
+        if not isinstance(vols_raw, list) or len(vols_raw) != VOLUME_COUNT:
+            raise JobError(
+                f"volumes 必须是 {VOLUME_COUNT} 个卷可写字节数的数组，如 [60000, 50000]"
+            )
+        volumes = []
+        for raw in vols_raw:
+            if isinstance(raw, bool) or not isinstance(raw, int):
+                raise JobError("卷可写字节数必须是整数")
+            if not (0 <= raw <= MAX_VOLUME_BYTES):
+                raise JobError(f"卷可写字节数必须在 0–{MAX_VOLUME_BYTES} 字节之间")
+            volumes.append(raw)
+        if not any(volumes):
+            raise JobError("两卷可写字节数不能都为 0")
+
     return JobSettings(
         level=level_raw,
         base_delay_ms=base_raw,
         slow_blocks=slow,
         fail_write_at=fail_at,
+        volumes=volumes,
     )
 
 
@@ -147,6 +184,18 @@ def meta():
             "sample_sha256": SAMPLE_SHA256,
             "base_delay_max": MAX_BASE_DELAY_MS,
             "data_dir": str(DATA_DIR),
+            "dual_volume": {
+                "dirs": [str(d) for d in VOLUME_DIRS],
+                "volume_count": VOLUME_COUNT,
+                "max_volume_bytes": MAX_VOLUME_BYTES,
+                "segment_bytes": SegmentWriter.SEGMENT_CAP,
+                "typical_gz_size": TYPICAL_GZ_SIZE,
+                # Combined exactly the level-6 gzip size: enough, with no slack.
+                "suggested_volumes": [
+                    TYPICAL_GZ_SIZE // 2,
+                    TYPICAL_GZ_SIZE - TYPICAL_GZ_SIZE // 2,
+                ],
+            },
         }
     )
 
@@ -223,6 +272,8 @@ def download_job(job_id: str):
         return jsonify({"error": str(exc)}), 404
     if not job.snapshot()["download_ready"]:
         return jsonify({"error": "作业未成功完成，没有可下载文件"}), 409
+    if job.settings.volumes is not None:
+        return _download_segments(job)
     path = job.final_path.resolve()
     if path.parent != job.job_dir.resolve() or not path.is_file():
         return jsonify({"error": "产物文件不存在"}), 404
@@ -235,6 +286,40 @@ def download_job(job_id: str):
     )
     response.headers["Cache-Control"] = "no-store"
     response.headers["Content-Length"] = str(path.stat().st_size)
+    return response
+
+
+def _download_segments(job):
+    """Stream a dual-volume job's segments back in order, as one gzip.
+
+    The server stores only the segment files; they are read and yielded
+    chunk by chunk, so memory use stays flat no matter how big the whole
+    package is.
+    """
+    allowed = {(Path(d) / "jobs" / job.id).resolve() for d in job.volume_dirs}
+    segments = []
+    for path, _size in job.final_segments or []:
+        resolved = Path(path).resolve()
+        if resolved.parent not in allowed or not resolved.is_file():
+            return jsonify({"error": "产物分段缺失"}), 404
+        segments.append(resolved)
+    if not segments:
+        return jsonify({"error": "产物分段缺失"}), 404
+    total = sum(p.stat().st_size for p in segments)
+
+    def stream():
+        for seg_path in segments:
+            with seg_path.open("rb") as fh:
+                while True:
+                    chunk = fh.read(STREAM_CHUNK)
+                    if not chunk:
+                        break
+                    yield chunk
+
+    response = app.response_class(stream(), mimetype="application/gzip")
+    response.headers["Content-Disposition"] = "attachment; filename=backup.gz"
+    response.headers["Content-Length"] = str(total)
+    response.headers["Cache-Control"] = "no-store"
     return response
 
 

@@ -4,6 +4,8 @@ ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     DRILL_DATA_DIR=/data \
+    DRILL_VOLUME_A=/vols/a \
+    DRILL_VOLUME_B=/vols/b \
     PORT=8000
 
 WORKDIR /app
@@ -17,15 +19,15 @@ COPY compressor.py app.py entrypoint.py ./
 COPY templates ./templates
 COPY static ./static
 
-RUN mkdir -p /data && chown -R drill:drill /data /app
+RUN mkdir -p /data /vols/a /vols/b && chown -R drill:drill /data /vols /app
 
 # Local imports must resolve from /app, not the (writable) cwd.
 ENV PYTHONPATH=/app
 
 EXPOSE 8000
 
-# The entrypoint runs as root only to fix ownership of a freshly created data
-# volume, then execs gunicorn as uid 10001.
+# The entrypoint runs as root only to fix ownership of freshly created data
+# and volume mounts, then execs gunicorn as uid 10001.
 # Single process, many threads: job state is in memory and the compression
 # slots are OS threads, so --workers must stay at 1.
 ENTRYPOINT ["python", "/app/entrypoint.py"]

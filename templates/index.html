@@ -46,6 +46,21 @@
         <span class="hint">在第 N 次块写入时抛错，作业终止且不留残包</span>
       </div>
 
+      <div class="field-row">
+        <label>存储模式</label>
+        <label class="radio"><input type="radio" name="storage-mode" value="single" checked> 单卷整包</label>
+        <label class="radio"><input type="radio" name="storage-mode" value="dual"> 双卷分段</label>
+        <span class="hint">一卷放不下整包时，把 gzip 字节流切成段，写满卷 A 再写卷 B</span>
+      </div>
+      <div class="field-row" id="volume-row" hidden>
+        <label for="vol-a">各卷可写</label>
+        <input id="vol-a" name="vol-a" type="number" min="0" step="1">
+        <span class="unit">B · 卷 A</span>
+        <input id="vol-b" name="vol-b" type="number" min="0" step="1">
+        <span class="unit">B · 卷 B</span>
+        <span class="hint" id="vol-hint"></span>
+      </div>
+
       <div class="actions">
         <button id="start" type="submit" class="primary">开始压制备份</button>
         <button id="fail-now" type="button" class="danger" disabled>立刻写盘失败</button>
@@ -68,6 +83,11 @@
       <div class="metric"><span class="label">在途（已领未写）</span><strong id="m-inflight">0</strong><span class="cap">峰值 <span id="m-inflight-peak">0</span>，含线程内</span></div>
       <div class="metric"><span class="label">耗时</span><strong id="m-elapsed">0.00s</strong></div>
       <div class="metric"><span class="label">gzip 大小</span><strong id="m-size">—</strong></div>
+    </div>
+    <div class="metrics volume-metrics" id="volume-metrics" hidden>
+      <div class="metric"><span class="label">卷 A 已写</span><strong id="m-vol-a">—</strong><span class="cap" id="m-vol-a-cap">—</span></div>
+      <div class="metric"><span class="label">卷 B 已写</span><strong id="m-vol-b">—</strong><span class="cap" id="m-vol-b-cap">—</span></div>
+      <div class="metric"><span class="label">分段数</span><strong id="m-segments">0</strong><span class="cap" id="m-seg-cap">—</span></div>
     </div>
     <p id="job-message" class="job-message" role="status"></p>
     <div class="order-rows">
@@ -109,6 +129,8 @@
       <li>领块前先占一个“已领未写”名额，名额上限 2，所以已压好待写、或还留在压缩线程里的块合计最多 2 块；压缩位因此会自然等写入器让出名额。</li>
       <li>被拖慢的块只占住它自己的压缩位和名额，写入器从不因后面的暂存块而跳过它——轮到谁写谁。</li>
       <li>写盘失败会立刻结束作业、释放暂存、删除残包；页面报错且下载按钮保持禁用。</li>
+      <li>双卷模式：gzip 字节流按 ≤64 KiB 切段，写满卷 A 的配额再写卷 B；按实际 gzip 字节记账，写入绝不超额，两卷合计刚好够也能成功。服务端只保存分段，下载时逐段流式拼回一个 gzip。</li>
+      <li>空间不够或任一卷写盘失败时，本单在两卷的分段都会被清掉，页面报错且不给下载。</li>
       <li>解压校验：浏览器拿到 gzip 后用 <code>DecompressionStream('gzip')</code> 解压，和 <code>/api/sample</code> 对比 SHA-256。</li>
     </ul>
   </section>

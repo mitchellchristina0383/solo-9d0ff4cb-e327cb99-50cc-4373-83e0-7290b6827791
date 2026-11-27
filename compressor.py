@@ -22,6 +22,18 @@ The writer writes to ``backup.gz.part``.  On a simulated disk failure the job
 is terminated, workers are stopped, staged fragments are dropped and both the
 partial and final paths are removed.  Only a successfully finished job renames
 the partial file to ``backup.gz`` and becomes downloadable.
+
+Dual-volume mode
+----------------
+When ``JobSettings.volumes`` holds two byte capacities, the writer switches to
+:class:`SegmentWriter`: the gzip byte stream (header, fragments, final block,
+trailer) is cut into segment files of at most ``SEGMENT_CAP`` bytes and placed
+on the first local volume that still has quota left.  Volume A is filled to
+exactly its capacity before volume B is used, so a combined capacity that
+exactly matches the gzip size still succeeds.  The server keeps only the
+segments; the download route streams them back in order.  If the stream runs
+out of quota or any volume write fails, the job's segments are removed from
+both volumes and nothing is downloadable.
 """
 
 from __future__ import annotations
@@ -51,6 +63,10 @@ MAX_LEVEL = 9
 DEFAULT_LEVEL = 6
 MAX_DELAY_MS = 10_000
 MAX_BASE_DELAY_MS = 5_000
+
+# Dual-volume mode: two local volumes, each with a per-job byte quota.
+VOLUME_COUNT = 2
+MAX_VOLUME_BYTES = 256 * 1024 * 1024
 
 
 # --- the built-in backup sample --------------------------------------------
@@ -119,6 +135,28 @@ def gzip_trailer(crc: int, size: int) -> bytes:
     return struct.pack("<II", crc & 0xFFFFFFFF, size & 0xFFFFFFFF)
 
 
+FINAL_EMPTY_BLOCK = b"\x03\x00"
+
+
+def fragment_sizes(level: int = DEFAULT_LEVEL) -> list[int]:
+    """Deflate-fragment size of every block at ``level`` (deterministic)."""
+    return [len(deflate_block(block, level)) for block in BLOCKS]
+
+
+def gzip_size_for_level(level: int = DEFAULT_LEVEL) -> int:
+    """Exact byte size of the gzip stream the writer emits at ``level``.
+
+    header + fragments + final empty block + CRC32/ISIZE trailer.  The sample
+    is deterministic, so this is exact — used to prefill volume quotas.
+    """
+    return (
+        len(GZIP_HEADER)
+        + sum(fragment_sizes(level))
+        + len(FINAL_EMPTY_BLOCK)
+        + 8
+    )
+
+
 # --- job model --------------------------------------------------------------
 
 
@@ -129,6 +167,9 @@ class JobSettings:
     base_delay_ms: int = 0
     slow_blocks: dict[int, int] = field(default_factory=dict)
     fail_write_at: Optional[int] = None
+    # Dual-volume mode: per-volume writable byte quotas, e.g. [60000, 50000].
+    # None means the classic single-file mode.
+    volumes: Optional[list[int]] = None
 
 
 @dataclass
@@ -159,13 +200,24 @@ class BlockState:
 class Job:
     """One compression run: two workers plus an ordered writer."""
 
-    def __init__(self, job_id: str, settings: JobSettings, data_dir: Path) -> None:
+    def __init__(
+        self,
+        job_id: str,
+        settings: JobSettings,
+        data_dir: Path,
+        volume_dirs: Optional[list[Path]] = None,
+    ) -> None:
         self.id = job_id
         self.settings = settings
         self.data_dir = Path(data_dir)
         self.job_dir = self.data_dir / "jobs" / job_id
         self.partial_path = self.job_dir / "backup.gz.part"
         self.final_path = self.job_dir / "backup.gz"
+        self.volume_dirs = [Path(d) for d in (volume_dirs or [])]
+        if settings.volumes is not None and len(self.volume_dirs) != len(
+            settings.volumes
+        ):
+            raise JobError("双卷模式需要与容量列表等长的卷目录")
 
         self.blocks = [
             BlockState(index=i, size=len(b)) for i, b in enumerate(BLOCKS)
@@ -192,6 +244,11 @@ class Job:
         self.fail_next = False
         # (block index, staged count observed just before it was written)
         self.write_events: list[tuple[int, int]] = []
+        # The active writer (ArchiveWriter or SegmentWriter); kept so the
+        # snapshot can report live per-volume byte counts in dual mode.
+        self.writer: Optional[object] = None
+        # Dual mode only: ordered [(segment path, size)] once complete.
+        self.final_segments: Optional[list[tuple[Path, int]]] = None
 
         self.lock = threading.RLock()
         self.cond = threading.Condition(self.lock)
@@ -248,6 +305,21 @@ class Job:
             self.fail_next = True
             return True
 
+    def _download_ready(self) -> bool:
+        if self.state != "complete":
+            return False
+        if self.settings.volumes is None:
+            return self.final_path.is_file()
+        return bool(self.final_segments) and all(
+            path.is_file() for path, _ in self.final_segments
+        )
+
+    def remove_artifacts(self) -> None:
+        """Delete everything this job may have left on any volume."""
+        shutil.rmtree(self.job_dir, ignore_errors=True)
+        for vdir in self.volume_dirs:
+            shutil.rmtree(Path(vdir) / "jobs" / self.id, ignore_errors=True)
+
     # -- snapshot --------------------------------------------------------
 
     def snapshot(self) -> dict:
@@ -255,10 +327,33 @@ class Job:
             now = time.monotonic()
             elapsed = (self.finished_at or now) - self.started_at
             staged_now = self._unwritten_count()
+            volumes_info = None
+            if self.settings.volumes is not None:
+                writer = self.writer
+                used = (
+                    list(writer.used)
+                    if writer is not None
+                    else [0] * len(self.settings.volumes)
+                )
+                seg_counts = [0] * len(self.settings.volumes)
+                if writer is not None:
+                    for seg in writer.segments:
+                        seg_counts[seg["volume"]] += 1
+                volumes_info = [
+                    {
+                        "dir": str(self.volume_dirs[i]),
+                        "capacity": self.settings.volumes[i],
+                        "used": used[i],
+                        "segments": seg_counts[i],
+                    }
+                    for i in range(len(self.settings.volumes))
+                ]
             return {
                 "job_id": self.id,
                 "state": self.state,
                 "finished": self.state != "running",
+                "mode": "dual" if self.settings.volumes is not None else "single",
+                "volumes": volumes_info,
                 "level": self.settings.level,
                 "base_delay_ms": self.settings.base_delay_ms,
                 "block_count": BLOCK_COUNT,
@@ -298,8 +393,7 @@ class Job:
                 "elapsed": round(elapsed, 3),
                 "gz_size": self.gz_size,
                 "crc32": f"{self.crc32:08x}" if self.crc32 else None,
-                "download_ready": self.state == "complete"
-                and self.final_path.is_file(),
+                "download_ready": self._download_ready(),
                 "download_url": f"/api/jobs/{self.id}/download"
                 if self.state == "complete"
                 else None,
@@ -411,9 +505,20 @@ class Job:
     # -- ordered writer --------------------------------------------------
 
     def _writer_main(self) -> None:
-        writer = ArchiveWriter(
-            self.partial_path, self.final_path, fail_at=self.settings.fail_write_at
-        )
+        if self.settings.volumes is None:
+            writer: ArchiveWriter | SegmentWriter = ArchiveWriter(
+                self.partial_path,
+                self.final_path,
+                fail_at=self.settings.fail_write_at,
+            )
+        else:
+            writer = SegmentWriter(
+                self.volume_dirs,
+                self.settings.volumes,
+                self.id,
+                fail_at=self.settings.fail_write_at,
+            )
+        self.writer = writer
         crc = 0
         total = 0
         try:
@@ -460,13 +565,22 @@ class Job:
             with self.cond:
                 if self.state == "running":
                     self.crc32 = crc
-                    self.gz_size = self.final_path.stat().st_size
+                    if self.settings.volumes is None:
+                        self.gz_size = self.final_path.stat().st_size
+                    else:
+                        self.gz_size = writer.total_bytes
+                        self.final_segments = [
+                            (seg["path"], seg["size"]) for seg in writer.segments
+                        ]
                     self.state = "complete"
                 self.finished_at = time.monotonic()
                 self.stop_event.set()
                 self.cond.notify_all()
         except OSError as exc:
-            self.fail(f"写盘失败（第 {writer.steps} 次块写入）：{exc}")
+            if "空间不足" in str(exc):
+                self.fail(f"空间不足（第 {writer.steps} 次块写入）：{exc}")
+            else:
+                self.fail(f"写盘失败（第 {writer.steps} 次块写入）：{exc}")
         except BaseException as exc:  # noqa: BLE001 - never let a thread die silently
             self.fail(f"写盘线程异常：{exc!r}")
         finally:
@@ -512,7 +626,7 @@ class ArchiveWriter:
     def close(self, crc: int, size: int) -> None:
         if self._fh is None:
             raise OSError("写入器已关闭")
-        self._fh.write(b"\x03\x00")
+        self._fh.write(FINAL_EMPTY_BLOCK)
         self._fh.write(gzip_trailer(crc, size))
         self._fh.flush()
         os.fsync(self._fh.fileno())
@@ -536,14 +650,154 @@ class ArchiveWriter:
                 pass
 
 
+def volume_label(index: int) -> str:
+    return "卷" + ("AB"[index] if index < 2 else str(index))
+
+
+class SegmentWriter:
+    """Ordered gzip writer that cuts the stream across quota-limited volumes.
+
+    The gzip byte stream (header, deflate fragments, final empty block,
+    trailer) is written into segment files of at most ``SEGMENT_CAP`` bytes.
+    Segments go to the first volume that still has quota left, so volume A is
+    filled to exactly its capacity before volume B is used.  Every byte of the
+    stream counts against the volume it lands on; a write never exceeds the
+    volume's quota, and a combined quota that exactly matches the stream size
+    succeeds.  When no volume has room for the next byte, the write raises
+    ``OSError`` ("空间不足") and the job removes its segments from all volumes.
+    """
+
+    SEGMENT_CAP = 64 * 1024
+
+    def __init__(
+        self,
+        volume_dirs: list[Path],
+        capacities: list[int],
+        job_id: str,
+        fail_at: Optional[int] = None,
+    ) -> None:
+        if len(volume_dirs) != len(capacities):
+            raise JobError("卷目录数必须与容量数一致")
+        self.volume_dirs = [Path(d) for d in volume_dirs]
+        self.capacities = list(capacities)
+        self.used = [0] * len(capacities)
+        self.job_id = job_id
+        self.fail_at = fail_at
+        self.steps = 0
+        self.total_bytes = 0
+        # Ordered manifest: {"volume": i, "path": Path, "size": n}.
+        self.segments: list[dict] = []
+        self._fh = None
+        self._seg_volume: Optional[int] = None
+        self._seg_size = 0
+
+    def _job_dir(self, volume: int) -> Path:
+        return self.volume_dirs[volume] / "jobs" / self.job_id
+
+    def _next_volume(self) -> Optional[int]:
+        for v in range(len(self.capacities)):
+            if self.used[v] < self.capacities[v]:
+                return v
+        return None
+
+    def _open_segment(self) -> None:
+        volume = self._next_volume()
+        if volume is None:
+            raise OSError(
+                f"空间不足：两卷合计 {sum(self.capacities)} 字节配额已写满，"
+                "gzip 流尚未写完"
+            )
+        job_dir = self._job_dir(volume)
+        job_dir.mkdir(parents=True, exist_ok=True)
+        path = job_dir / f"seg-{len(self.segments):05d}"
+        self._fh = path.open("wb")
+        self._seg_volume = volume
+        self._seg_size = 0
+        self.segments.append({"volume": volume, "path": path, "size": 0})
+
+    def _close_segment(self) -> None:
+        if self._fh is not None:
+            self._fh.flush()
+            os.fsync(self._fh.fileno())
+            self._fh.close()
+            self._fh = None
+            self.segments[-1]["size"] = self._seg_size
+        self._seg_volume = None
+        self._seg_size = 0
+
+    def _write_stream(self, data: bytes) -> None:
+        view = memoryview(data)
+        while len(view) > 0:
+            if self._fh is None:
+                self._open_segment()
+            volume = self._seg_volume
+            room = min(
+                self.capacities[volume] - self.used[volume],
+                self.SEGMENT_CAP - self._seg_size,
+            )
+            if room <= 0:
+                self._close_segment()
+                continue
+            n = min(room, len(view))
+            self._fh.write(view[:n])
+            self.used[volume] += n
+            self._seg_size += n
+            self.total_bytes += n
+            view = view[n:]
+            if (
+                self._seg_size >= self.SEGMENT_CAP
+                or self.used[volume] >= self.capacities[volume]
+            ):
+                self._close_segment()
+
+    def open(self) -> None:
+        self._write_stream(GZIP_HEADER)
+
+    def write_block(self, fragment: bytes) -> None:
+        self.steps += 1
+        if self.fail_at is not None and self.steps == self.fail_at:
+            volume = (
+                self._seg_volume
+                if self._seg_volume is not None
+                else self._next_volume()
+            )
+            where = f"写入{volume_label(volume)}时" if volume is not None else ""
+            raise OSError(
+                f"模拟 ENOSPC：第 {self.steps} 个块{where}磁盘写满"
+            )
+        self._write_stream(fragment)
+
+    def close(self, crc: int, size: int) -> None:
+        self._write_stream(FINAL_EMPTY_BLOCK)
+        self._write_stream(gzip_trailer(crc, size))
+        self._close_segment()
+
+    def abort(self) -> None:
+        if self._fh is not None:
+            try:
+                self._fh.close()
+            except OSError:
+                pass
+            self._fh = None
+        # Remove this job's segments from every volume.
+        for v in range(len(self.volume_dirs)):
+            shutil.rmtree(self._job_dir(v), ignore_errors=True)
+
+
 # --- job registry -----------------------------------------------------------
 
 
 class JobManager:
     """In-memory registry; gunicorn must run a single process (threads)."""
 
-    def __init__(self, data_dir: Path, keep: int = 8) -> None:
+    def __init__(
+        self,
+        data_dir: Path,
+        volume_dirs: Optional[list[Path]] = None,
+        keep: int = 8,
+    ) -> None:
         self.data_dir = Path(data_dir)
+        self.volume_dirs = [Path(d) for d in (volume_dirs or [])]
         self.keep = keep
         self._jobs: dict[str, Job] = {}
         self._lock = threading.Lock()
@@ -554,7 +808,7 @@ class JobManager:
             if running:
                 raise Conflict(f"已有作业 {running[0].id} 正在运行，请先等待或取消")
             job_id = uuid.uuid4().hex[:12]
-            job = Job(job_id, settings, self.data_dir)
+            job = Job(job_id, settings, self.data_dir, self.volume_dirs)
             self._jobs[job_id] = job
             self._prune_locked()
         job.start()
@@ -584,14 +838,22 @@ class JobManager:
         ]
         for job_id in done[: max(0, len(self._jobs) - self.keep)]:
             job = self._jobs.pop(job_id)
-            shutil.rmtree(job.job_dir, ignore_errors=True)
+            job.remove_artifacts()
 
 
 def run_job(
-    settings: JobSettings, data_dir: Path, job_id: Optional[str] = None
+    settings: JobSettings,
+    data_dir: Path,
+    job_id: Optional[str] = None,
+    volume_dirs: Optional[list[Path]] = None,
 ) -> Job:
     """Synchronous helper used by tests and the verification script."""
-    job = Job(job_id or f"local-{uuid.uuid4().hex[:8]}", settings, Path(data_dir))
+    job = Job(
+        job_id or f"local-{uuid.uuid4().hex[:8]}",
+        settings,
+        Path(data_dir),
+        volume_dirs,
+    )
     job.start()
     job.wait(timeout=120)
     return job

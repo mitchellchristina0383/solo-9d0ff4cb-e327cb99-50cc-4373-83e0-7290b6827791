@@ -10,8 +10,12 @@ services:
     environment:
       PORT: "8000"
       DRILL_DATA_DIR: /data
+      DRILL_VOLUME_A: /vols/a
+      DRILL_VOLUME_B: /vols/b
     volumes:
       - drill-data:/data
+      - drill-vol-a:/vols/a
+      - drill-vol-b:/vols/b
     tmpfs:
       - /tmp:size=32m
     security_opt:
@@ -30,3 +34,5 @@ services:
 
 volumes:
   drill-data:
+  drill-vol-a:
+  drill-vol-b:
